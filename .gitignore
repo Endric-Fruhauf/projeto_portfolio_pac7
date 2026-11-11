@@ -1,8 +1,17 @@
+
+# Configurações locais e credenciais
+config.py
+config_local.py
+.env
+.env.*
+!.env.example
+
 # Chaves e certificados
 *.pem
 *.key
 *.p12
 *.pfx
+certificados/
 
 # Logs
 *.log
@@ -13,6 +22,25 @@ logs/
 *.sqlite3
 *.db
 
-# Variáveis de ambiente
-.env.*
-!.env.example
+# Ambientes virtuais
+.venv/
+venv/
+env/
+
+# Cache Python
+__pycache__/
+*.py[cod]
+*.pyo
+
+# IDE
+.idea/
+.vscode/
+
+# Testes e caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Arquivos temporários
+*.tmp
+*.bak
