@@ -1,3 +1,4 @@
+
 <!DOCTYPE html>
 <html lang="pt-BR">
 <head>
@@ -49,13 +50,30 @@
             </nav>
 
             <div class="sidebar-footer">
+
                 <span>
                     {{ session.get('admin_nome', 'Administrador') }}
                 </span>
 
-                <a href="{{ url_for('logout') }}">
-                    Sair do sistema
-                </a>
+                <form
+                    method="POST"
+                    action="{{ url_for('logout') }}"
+                    class="logout-form"
+                >
+                    <input
+                        type="hidden"
+                        name="csrf_token"
+                        value="{{ csrf_token }}"
+                    >
+
+                    <button
+                        type="submit"
+                        class="logout-button"
+                    >
+                        Sair do sistema
+                    </button>
+                </form>
+
             </div>
 
         </aside>

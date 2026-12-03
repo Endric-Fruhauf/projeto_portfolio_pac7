@@ -1,8 +1,10 @@
+
 from flask import Flask, render_template, request, redirect, url_for, session, flash
 import mysql.connector
 from werkzeug.security import check_password_hash, generate_password_hash
 from threading import Thread, Lock
 from datetime import timedelta
+from functools import wraps
 import os
 import time
 import math
@@ -13,12 +15,14 @@ import binascii
 
 from idface import IDFaceClient, IDFaceError
 from servidor import iniciar_servidor
+from idface_lock import IDFACE_LOCK
 import config
 
 
 app = Flask(__name__)
 app.secret_key = config.FLASK_SECRET_KEY
 print("### WICKEDBOTZ APP.PY REVISADO CARREGADO ###", flush=True)
+
 
 # =====================================
 # CONFIGURACOES DE SEGURANCA
@@ -31,13 +35,38 @@ DEBUG = os.getenv("FLASK_DEBUG", "false").lower() in (
     "on"
 )
 
+# Em produção, o cookie fica restrito a conexões HTTPS por padrão.
+# Para testar localmente por HTTP, defina FLASK_COOKIE_SECURE=false.
+COOKIE_SECURE = os.getenv(
+    "FLASK_COOKIE_SECURE",
+    "false" if DEBUG else "true"
+).lower() in ("1", "true", "yes", "on")
+
 app.config.update(
     MAX_CONTENT_LENGTH=6 * 1024 * 1024,
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
-    SESSION_COOKIE_SECURE=False,
+    SESSION_COOKIE_SECURE=COOKIE_SECURE,
     PERMANENT_SESSION_LIFETIME=timedelta(hours=8)
 )
+
+
+def gerar_token_csrf():
+    """Gera e mantém um token CSRF associado à sessão atual."""
+    token = session.get("csrf_token")
+
+    if not isinstance(token, str) or not token:
+        token = secrets.token_urlsafe(32)
+        session["csrf_token"] = token
+
+    return token
+
+
+@app.context_processor
+def disponibilizar_token_csrf():
+    """Disponibiliza o token CSRF automaticamente em todos os templates."""
+    return {"csrf_token": gerar_token_csrf()}
+
 
 LIMITE_TENTATIVAS_LOGIN = 5
 JANELA_TENTATIVAS_SEGUNDOS = 15 * 60
@@ -45,6 +74,24 @@ TEMPO_BLOQUEIO_SEGUNDOS = 15 * 60
 
 _tentativas_login = {}
 _lock_tentativas_login = Lock()
+
+
+def requerer_bloqueio_idface(funcao):
+    """
+    Impede que operações do Flask no iDFace concorram com a sincronização.
+
+    O bloqueio é adquirido somente em requisições POST. Assim, páginas
+    GET que apenas consultam o MySQL não bloqueiam o equipamento.
+    """
+    @wraps(funcao)
+    def wrapper(*args, **kwargs):
+        if request.method == "POST":
+            with IDFACE_LOCK:
+                return funcao(*args, **kwargs)
+
+        return funcao(*args, **kwargs)
+
+    return wrapper
 
 
 def verificar_bloqueio_login(ip):
@@ -280,6 +327,36 @@ def validar_sessao_administrativa():
             conexao.close()
 
 
+@app.before_request
+def proteger_requisicoes_csrf():
+    """Exige token CSRF válido em todas as requisições que alteram dados."""
+    metodos_protegidos = {"POST", "PUT", "PATCH", "DELETE"}
+
+    if request.method not in metodos_protegidos:
+        return None
+
+    token_sessao = session.get("csrf_token", "")
+    token_recebido = (
+        request.form.get("csrf_token", "")
+        or request.headers.get("X-CSRF-Token", "")
+    )
+
+    if (
+        not isinstance(token_sessao, str)
+        or not isinstance(token_recebido, str)
+        or not token_sessao
+        or not token_recebido
+        or not hmac.compare_digest(token_sessao, token_recebido)
+    ):
+        return (
+            "Requisição bloqueada: token CSRF inválido ou ausente. "
+            "Atualize a página e tente novamente.",
+            400
+        )
+
+    return None
+
+
 def bloquear_se_nao_master():
     if not administrador_logado():
         return redirect(url_for("login"))
@@ -408,15 +485,9 @@ def painel():
     if not administrador_logado():
         return redirect(url_for("login"))
 
-    csrf_token = session.get("csrf_token")
-    if not csrf_token:
-        csrf_token = secrets.token_urlsafe(32)
-        session["csrf_token"] = csrf_token
-
     return render_template(
         "painel.html",
-        master_logado=master_logado(),
-        csrf_token=csrf_token
+        master_logado=master_logado()
     )
 
 
@@ -501,29 +572,22 @@ def registrar_abertura_remota(
             conexao.close()
 
 
+# =====================================
+# ABERTURA REMOTA
+# =====================================
+
 @app.route("/painel/abrir-porta", methods=["POST"])
+@requerer_bloqueio_idface
 def abrir_porta_remota():
 
     if not administrador_logado():
         return redirect(url_for("login"))
-
-    token_sessao = session.get("csrf_token", "")
-    token_formulario = request.form.get("csrf_token", "")
-
-    if (
-        not token_sessao
-        or not token_formulario
-        or not hmac.compare_digest(token_sessao, token_formulario)
-    ):
-        return "Solicitação inválida. Atualize a página e tente novamente.", 400
 
     conexao = None
     cursor = None
     administrador = None
 
     try:
-        # A permissão é consultada novamente no MySQL.
-        # Não confiamos somente no perfil armazenado na sessão.
         conexao = conectar_banco()
         cursor = conexao.cursor(dictionary=True)
 
@@ -577,15 +641,11 @@ def abrir_porta_remota():
     try:
         with IDFaceClient() as idface:
 
-            # Descobre o identificador da SecBox conectada ao iDFace.
-            # Assim não presumimos um ID fixo que pode variar por equipamento.
             estado_portas = idface.requisicao(
                 "doors_state.fcgi",
                 {}
             )
 
-            # Diagnóstico temporário: registra somente a estrutura retornada
-            # pelo equipamento, sem expor sessão, senha ou credenciais.
             print(
                 "[DIAGNOSTICO SECOBOX] Resposta completa de "
                 f"doors_state.fcgi: {estado_portas!r}",
@@ -620,11 +680,6 @@ def abrir_porta_remota():
                     "Consulte o log [DIAGNOSTICO SECOBOX] do servidor."
                 )
 
-            # A documentação oficial da Control iD apresenta duas entradas
-            # no retorno de doors_state.fcgi para equipamentos com SecBox.
-            # No exemplo oficial de acionamento do módulo externo, o ID usado
-            # é 65793. Portanto, não devemos exigir que a lista tenha apenas
-            # um item nem escolher simplesmente o primeiro ID retornado.
             sec_boxes_validas = [
                 sec_box for sec_box in sec_boxes
                 if isinstance(sec_box, dict) and sec_box.get("id") is not None
@@ -683,9 +738,7 @@ def abrir_porta_remota():
                     "O iDFace recusou o acionamento da SecBox."
                 )
 
-        detalhe = (
-            "Comando de abertura remota enviado ao iDFace."
-        )
+        detalhe = "Comando de abertura remota enviado ao iDFace."
 
         id_compartilhado = registrar_abertura_remota(
             administrador["id"],
@@ -856,21 +909,8 @@ def usuarios():
         """
 
         cursor.execute(consulta, tuple(parametros))
-
         lista_usuarios = cursor.fetchall()
 
-        print(
-            "[DIAGNOSTICO REGISTROS REMOTOS]",
-            [
-                {
-                    "id": registro.get("id"),
-                    "nome_administrador": registro.get("nome_administrador"),
-                    "tipo": type(registro).__name__
-                }
-                for registro in registros_remotos
-            ],
-            flush=True
-        )
         return render_template(
             "usuarios.html",
             usuarios=lista_usuarios,
@@ -904,7 +944,51 @@ def usuarios():
             conexao.close()
 
 
-# =====================================
+def mensagem_amigavel_abertura_remota(detalhe):
+    """Converte erros técnicos de abertura remota em mensagens para a interface."""
+
+    erro = (detalhe or "").lower()
+
+    if any(termo in erro for termo in (
+        "connecttimeout",
+        "readtimeout",
+        "connectionerror",
+        "max retries exceeded",
+        "timed out",
+        "connection refused",
+        "failed to establish a new connection"
+    )):
+        return (
+            "Não foi possível estabelecer comunicação com o dispositivo "
+            "de acesso. Verifique se o iDFace está ligado e conectado à rede."
+        )
+
+    if "recusou o acionamento" in erro or "denied" in erro:
+        return (
+            "O iDFace recebeu o comando, mas recusou o acionamento da SecBox. "
+            "Verifique a configuração e o estado do dispositivo."
+        )
+
+    if "secbox" in erro and (
+        "identificar" in erro or "ids retornados" in erro
+    ):
+        return (
+            "Não foi possível identificar a SecBox configurada para abertura. "
+            "Verifique a configuração do dispositivo."
+        )
+
+    if "formato inesperado" in erro or "unexpected" in erro:
+        return (
+            "O iDFace retornou uma resposta inesperada. "
+            "Verifique o dispositivo e os logs do servidor."
+        )
+
+    return (
+        "Não foi possível concluir a abertura remota. "
+        "Consulte os logs do servidor para mais detalhes."
+    )
+
+
 # =====================================
 # REGISTROS DE ACESSO
 # =====================================
@@ -928,8 +1012,6 @@ def registros_acesso():
         conexao = conectar_banco()
         cursor = conexao.cursor(dictionary=True)
 
-        # Eventos de acesso registrados pelo equipamento iDFace.
-        # O identificador exibido vem da sequência global compartilhada.
         consulta_faciais = """
             SELECT
                 r.id,
@@ -947,6 +1029,7 @@ def registros_acesso():
                 ON h.tipo_registro = 'facial'
                AND h.id_registro_origem = r.id
             WHERE 1 = 1
+              AND (r.evento IS NULL OR r.evento <> 12)
         """
 
         parametros_faciais = []
@@ -986,8 +1069,6 @@ def registros_acesso():
                 "detalhe_exibicao": None
             })
 
-        # Comandos de abertura remota solicitados por administradores.
-        # O JOIN recupera o mesmo contador global usado pelos eventos faciais.
         consulta_remotas = """
             SELECT
                 a.id,
@@ -1047,10 +1128,15 @@ def registros_acesso():
                 "resultado_exibicao": (
                     "Comando enviado" if sucesso else "Falha no comando"
                 ),
-                "detalhe_exibicao": registro.get("detalhe")
+                "detalhe_exibicao": (
+                    registro.get("detalhe")
+                    if sucesso
+                    else mensagem_amigavel_abertura_remota(
+                        registro.get("detalhe")
+                    )
+                )
             })
 
-        # Une os dois tipos de registro em ordem cronológica decrescente.
         registros.sort(
             key=lambda item: (
                 item.get("data_hora") is not None,
@@ -1087,10 +1173,12 @@ def registros_acesso():
             conexao.close()
 
 
+# =====================================
 # CADASTRAR NOVO USUARIO
 # =====================================
 
 @app.route("/usuarios/novo", methods=["GET", "POST"])
+@requerer_bloqueio_idface
 def novo_usuario():
 
     if not administrador_logado():
@@ -1265,7 +1353,8 @@ def novo_usuario():
             f"Usuário cadastrado: {nome} | "
             f"Categoria: {descricao_categoria} | "
             f"MySQL: {id_usuario} | "
-            f"iDFace: {id_idface}"
+            f"iDFace: {id_idface}",
+            flush=True
         )
 
         return redirect(url_for("usuarios"))
@@ -1338,6 +1427,7 @@ def novo_usuario():
 # =====================================
 
 @app.route("/usuarios/<int:id_usuario>/foto-facial", methods=["POST"])
+@requerer_bloqueio_idface
 def atualizar_foto_facial(id_usuario):
     """Atualiza a foto facial no iDFace e mantém uma cópia no MySQL."""
 
@@ -1350,9 +1440,6 @@ def atualizar_foto_facial(id_usuario):
         flash("Selecione uma foto JPG para enviar.", "erro")
         return redirect(url_for("editar_usuario", id_usuario=id_usuario))
 
-    # O endpoint de imagem do iDFace recebe a foto em formato binário.
-    # Para manter compatibilidade com o formato já utilizado pelo projeto,
-    # este envio aceita JPEG (JPG) e limita o arquivo a 5 MB.
     tamanho_maximo = 5 * 1024 * 1024
     imagem_bytes = arquivo.stream.read(tamanho_maximo + 1)
 
@@ -1432,8 +1519,6 @@ def atualizar_foto_facial(id_usuario):
         )
         foto_anterior = cursor.fetchone()
 
-        # Garante timestamp crescente mesmo se duas fotos forem enviadas
-        # dentro do mesmo segundo. O iDFace usa esse valor para versionar a imagem.
         if foto_anterior and foto_anterior.get("timestamp_foto") is not None:
             timestamp_novo = max(
                 timestamp_novo,
@@ -1443,8 +1528,6 @@ def atualizar_foto_facial(id_usuario):
         id_idface = usuario["id_idface"]
         nome_usuario = usuario["nome"]
 
-        # Primeiro atualiza o equipamento. Só grava a nova cópia local
-        # depois que o iDFace confirmar o recebimento da imagem.
         with IDFaceClient() as idface:
             idface.restaurar_foto_usuario(
                 id_idface,
@@ -1492,8 +1575,6 @@ def atualizar_foto_facial(id_usuario):
             flush=True
         )
 
-        # Se o iDFace já recebeu a nova foto, tenta restaurar a versão
-        # anterior caso a gravação no MySQL tenha falhado.
         if id_idface is not None and foto_anterior:
             try:
                 with IDFaceClient() as idface:
@@ -1529,6 +1610,7 @@ def atualizar_foto_facial(id_usuario):
 # =====================================
 
 @app.route("/usuarios/editar/<int:id_usuario>", methods=["GET", "POST"])
+@requerer_bloqueio_idface
 def editar_usuario(id_usuario):
 
     if not administrador_logado():
@@ -1624,7 +1706,6 @@ def editar_usuario(id_usuario):
             ""
         )
 
-        # Somente MASTER pode modificar o cargo.
         if eh_master:
             categoria = request.form.get(
                 "categoria",
@@ -1659,9 +1740,7 @@ def editar_usuario(id_usuario):
             )
 
         if not nome:
-            return renderizar_erro(
-                "Informe o nome do usuário."
-            )
+            return renderizar_erro("Informe o nome do usuário.")
 
         if categoria not in ("membro", "administrador", "master"):
             return renderizar_erro(
@@ -1752,9 +1831,7 @@ def editar_usuario(id_usuario):
                 categoria
             )
 
-        id_administrador_existente = usuario.get(
-            "id_administrador"
-        )
+        id_administrador_existente = usuario.get("id_administrador")
 
         perfil_anterior = (
             usuario.get("perfil_administrativo")
@@ -1764,7 +1841,6 @@ def editar_usuario(id_usuario):
 
         id_administrador_logado = session.get("admin_id")
 
-        # Impede que o administrador atual rebaixe a própria conta.
         if (
             eh_administrador
             and id_administrador_existente == id_administrador_logado
@@ -1778,7 +1854,6 @@ def editar_usuario(id_usuario):
                 perfil_anterior
             )
 
-        # Protege o último administrador ativo.
         if eh_administrador and not sera_administrador:
             cursor.execute(
                 """
@@ -1800,8 +1875,6 @@ def editar_usuario(id_usuario):
                     perfil_anterior
                 )
 
-        # Protege o último MASTER, inclusive quando ele seria
-        # transformado em administrador comum.
         if (
             eh_administrador
             and perfil_anterior == "master"
@@ -1833,8 +1906,6 @@ def editar_usuario(id_usuario):
         id_idface = usuario["id_idface"]
 
         try:
-            # Marca a alteração antes da primeira operação no iDFace.
-            # Assim, se a segunda operação falhar, o nome também será restaurado.
             with IDFaceClient() as idface:
                 idface_alterado = True
 
@@ -1859,9 +1930,7 @@ def editar_usuario(id_usuario):
             if sera_administrador:
                 if id_administrador_existente:
                     if senha_admin:
-                        senha_hash = generate_password_hash(
-                            senha_admin
-                        )
+                        senha_hash = generate_password_hash(senha_admin)
 
                         cursor.execute(
                             """
@@ -1904,9 +1973,7 @@ def editar_usuario(id_usuario):
                         )
 
                 else:
-                    senha_hash = generate_password_hash(
-                        senha_admin
-                    )
+                    senha_hash = generate_password_hash(senha_admin)
 
                     cursor.execute(
                         """
@@ -1950,7 +2017,6 @@ def editar_usuario(id_usuario):
 
             conexao.commit()
 
-            # Atualiza a sessão caso o MASTER tenha editado o próprio nome.
             if (
                 id_administrador_existente
                 and id_administrador_existente == id_administrador_logado
@@ -1977,7 +2043,6 @@ def editar_usuario(id_usuario):
                 flush=True
             )
 
-            # Restaura o nome e a permissão que existiam antes da operação.
             if idface_alterado:
                 try:
                     with IDFaceClient() as idface:
@@ -2070,6 +2135,7 @@ def editar_usuario(id_usuario):
 # =====================================
 
 @app.route("/usuarios/excluir/<int:id_usuario>", methods=["POST"])
+@requerer_bloqueio_idface
 def excluir_usuario(id_usuario):
 
     if not administrador_logado():
@@ -2108,9 +2174,7 @@ def excluir_usuario(id_usuario):
 
         if usuario["id_idface"] is not None:
             with IDFaceClient() as idface:
-                idface.excluir_usuario(
-                    usuario["id_idface"]
-                )
+                idface.excluir_usuario(usuario["id_idface"])
 
         cursor.execute(
             """
@@ -2249,6 +2313,7 @@ def editar_administrador(id_administrador):
     "/administradores/excluir/<int:id_administrador>",
     methods=["POST"]
 )
+@requerer_bloqueio_idface
 def excluir_administrador(id_administrador):
 
     print(
@@ -2262,9 +2327,7 @@ def excluir_administrador(id_administrador):
         return resposta_bloqueio
 
     if id_administrador == session.get("admin_id"):
-        print(
-            "Exclusão bloqueada: tentativa de autoexclusão."
-        )
+        print("Exclusão bloqueada: tentativa de autoexclusão.")
         return redirect(url_for("usuarios"))
 
     conexao = None
@@ -2403,17 +2466,18 @@ def excluir_administrador(id_administrador):
             "Categoria: membro | "
             "Ativo: 0 | "
             "Conta administrativa removida | "
-            "Histórico preservado."
+            "Histórico preservado.",
+            flush=True
         )
 
         if id_idface is not None:
-
             try:
                 with IDFaceClient() as idface:
                     idface.excluir_usuario(id_idface)
 
                 print(
-                    f"Identificação removida do iDFace: {id_idface}"
+                    f"Identificação removida do iDFace: {id_idface}",
+                    flush=True
                 )
 
             except IDFaceError as erro_idface:
@@ -2423,13 +2487,15 @@ def excluir_administrador(id_administrador):
                     "do iDFace neste momento. "
                     "A sincronização automática deverá tentar "
                     "removê-la posteriormente. "
-                    f"Erro: {erro_idface}"
+                    f"Erro: {erro_idface}",
+                    flush=True
                 )
 
         else:
             print(
                 "ATENÇÃO: o administrador não possuía ID associado "
-                "ao iDFace. O cadastro foi inativado no MySQL."
+                "ao iDFace. O cadastro foi inativado no MySQL.",
+                flush=True
             )
 
         return redirect(url_for("usuarios"))
@@ -2439,7 +2505,7 @@ def excluir_administrador(id_administrador):
         if conexao:
             conexao.rollback()
 
-        print(f"Erro ao excluir administrador: {erro}")
+        print(f"Erro ao excluir administrador: {erro}", flush=True)
 
         return redirect(url_for("usuarios"))
 
@@ -2455,11 +2521,9 @@ def excluir_administrador(id_administrador):
 # ENCERRAR SESSAO
 # =====================================
 
-@app.route("/logout")
+@app.route("/logout", methods=["POST"])
 def logout():
-
     session.clear()
-
     return redirect(url_for("login"))
 
 
@@ -2487,10 +2551,33 @@ def iniciar_sincronizacao():
 
 if __name__ == "__main__":
 
-    if (
-        not DEBUG
-        or os.environ.get("WERKZEUG_RUN_MAIN") == "true"
-    ):
+    if DEBUG:
+        # Desenvolvimento: mantém o servidor de desenvolvimento do Flask.
+        # A sincronização é iniciada somente no processo filho do reloader.
+        if os.environ.get("WERKZEUG_RUN_MAIN") == "true":
+            iniciar_sincronizacao()
+
+        app.run(debug=True)
+
+    else:
+        # Produção: inicia a sincronização uma vez e executa com Waitress.
         iniciar_sincronizacao()
 
-    app.run(debug=DEBUG)
+        from waitress import serve
+
+        host = os.getenv("WAITRESS_HOST", "127.0.0.1")
+        porta = int(os.getenv("PORT", "5000"))
+        threads = int(os.getenv("WAITRESS_THREADS", "8"))
+
+        print(
+            f"Wickedbotz iniciado com Waitress em http://{host}:{porta} "
+            f"({threads} threads).",
+            flush=True
+        )
+
+        serve(
+            app,
+            host=host,
+            port=porta,
+            threads=threads
+        )

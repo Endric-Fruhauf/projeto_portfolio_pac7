@@ -29,6 +29,8 @@
         class="new-user-form"
     >
 
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+
         <label for="nome">Nome completo</label>
 
         <input

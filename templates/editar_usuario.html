@@ -58,6 +58,8 @@
               enctype="multipart/form-data"
               class="edit-user-upload-form"
               id="form-foto-facial">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+
             <div class="edit-user-field">
                 <label for="foto_facial">Selecionar foto do computador</label>
                 <input type="file"
@@ -79,6 +81,8 @@
           action="{{ url_for('editar_usuario', id_usuario=usuario.id) }}"
           class="edit-user-form"
           id="form-editar-usuario">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+
         <div class="edit-user-field">
             <label for="id_usuario">ID do usuário</label>
             <input type="text" id="id_usuario" value="{{ usuario.id }}" disabled>
